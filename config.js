@@ -1,4 +1,7 @@
-/* WorkLog 설정: Apps Script 웹앱 주소(…/exec). 데이터는 이 주소의 서버가 접속 코드로 로그인한 기기에만 보냅니다. */
+/* WorkLog 설정
+ * api: Apps Script 웹앱 주소(…/exec) — 구글 시트(백업 사본)·내보내기·텔레그램·갤럭시 달력
+ * firebase: Firebase 콘솔 → 프로젝트 설정 → 내 앱의 firebaseConfig. 비어 있으면(null) 예전처럼 구글 시트만 씁니다. */
 window.WL_CONFIG = {
-  api: "https://script.google.com/macros/s/AKfycbzmjlHySTUelT6D8wyP3__EBECFkh9XHzJOPuEqqdLlDOEAuXKFP2Pfgbbf5W4y62lZ/exec"
+  api: "https://script.google.com/macros/s/AKfycbzmjlHySTUelT6D8wyP3__EBECFkh9XHzJOPuEqqdLlDOEAuXKFP2Pfgbbf5W4y62lZ/exec",
+  firebase: null
 };

@@ -10,7 +10,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" href="icons/icon-192.png">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
-<script src="config.js?v=1.8.0"></script>
+<script src="config.js?v=2.0.0"></script>
 <meta name="robots" content="noindex">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-visual">
 <title>WorkLog</title>
@@ -396,6 +396,9 @@ var TOKEN_KEY = 'worklog-session-v1', APIKEY = 'worklog-api';
 function lsGet(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
 function lsSet(k, v) { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) {} }
 var API_URL = IS_SITE ? (CFG.api || lsGet(APIKEY) || '') : '';
+/* 2.0.0: config.js에 firebase 설정이 있으면 데이터는 Firebase(Firestore)에, 구글 시트는 백업용 사본(미러)으로 씁니다. */
+var FBC = IS_SITE && CFG.firebase && CFG.firebase.projectId && CFG.firebase.apiKey ? CFG.firebase : null;
+var IS_FB = !!FBC;
 function rawRpc(body) {
   if (IS_GAS) return new Promise(function (resolve, reject) {
     google.script.run
@@ -415,6 +418,7 @@ function liveApi(action, args) {
     if (r && r.ok) return r.data;
     var e = new Error((r && r.error) || '알 수 없는 오류');
     if (r && r.auth) { e.auth = true; authLost(); }
+    if (r && r.moved) { e.moved = true; showMoved(r.site); }
     throw e;
   });
 }
@@ -589,7 +593,7 @@ var Demo = (function () {
   return { api: api, reset: function () { try { localStorage.removeItem(KEY); } catch (e) {} db = seed(); save(); } };
 })();
 
-var api = IS_LIVE ? liveApi : Demo.api;
+var api = IS_FB ? fbApi : IS_LIVE ? liveApi : Demo.api;
 
 /* ═════════════════════ 공통 도구 ═════════════════════ */
 function $(s, el) { return (el || document).querySelector(s); }
@@ -1168,7 +1172,7 @@ function apply(results) {
 }
 /* 26. 즉시 저장: 화면에 먼저 반영하고, 서버 저장은 줄을 세워 뒤에서 차례로 보냅니다.
  * 보내지 못한 변경은 이 기기에 남겨 두었다가 다시 보냅니다(앱을 닫아도 다음에 열 때 이어서 보냄). */
-var QKEY = 'worklog-queue-v1', QUEUE = [], flushing = false, retryTimer = null, saveBarTimer = null;
+var QKEY = IS_FB ? 'worklog-fbqueue-v1' : 'worklog-queue-v1', QUEUE = [], flushing = false, retryTimer = null, saveBarTimer = null;
 if (IS_LIVE) { try { QUEUE = JSON.parse(localStorage.getItem(QKEY) || '[]') || []; } catch (e) { QUEUE = []; } }
 function saveQueue() { if (!IS_LIVE) return; try { localStorage.setItem(QKEY, JSON.stringify(QUEUE)); } catch (e) {} }
 function pendingIds() { var m = {}; QUEUE.forEach(function (q) { q.ops.forEach(function (o) { m[o.table + ':' + (o.rec ? o.rec.id : o.id)] = 1; }); }); return m; }
@@ -1200,7 +1204,7 @@ function flushQueue() {
   api('mutate', { ops: job.ops }).then(function (r) {
     QUEUE.shift(); saveQueue(); flushing = false; S.saveError = '';
     var p = pendingIds(); apply((r || []).filter(function (x) { return !p[x.table + ':' + x.rec.id]; }));
-    if (job.ops.some(function (o) { return o.table === 'events' || o.table === 'markers'; })) gcalFlushSoon();
+    if (!IS_FB && job.ops.some(function (o) { return o.table === 'events' || o.table === 'markers'; })) gcalFlushSoon();
     flushQueue();
   }, function (e) {
     flushing = false; S.saveError = (e && e.message) || String(e); saveUI();
@@ -1220,7 +1224,7 @@ function saveUI() {
 window.addEventListener('online', function () { flushQueue(); });
 var gcalTimer = null;
 function gcalFlushSoon() { if (!IS_LIVE || !(S.integ && S.integ.gcal && S.integ.gcal.on)) return; clearTimeout(gcalTimer); gcalTimer = setTimeout(function () { api('gcalFlush').catch(function () {}); }, 3000); }
-var CACHE_KEY = 'worklog-cache-v1', cacheTimer = null;
+var CACHE_KEY = IS_FB ? 'worklog-fbcache-v1' : 'worklog-cache-v1', cacheTimer = null;
 function saveCacheSoon() {
   DLC = null; BIZM = {};
   if (!IS_LIVE) return;
@@ -1686,6 +1690,14 @@ function viewSettings() {
 }
 /* 41. 접속 기기: 기기마다 접속 코드로 한 번 로그인합니다. 잃어버린 기기는 여기서 해제합니다. */
 function devicesSection() {
+  if (IS_FB) {
+    var em = (FB.user && FB.user.email) || S.fbEmail || '';
+    return '<section class="card stack"><h2>계정 · 백업 사본</h2>' +
+      '<p style="margin:0">데이터는 <b>Firebase</b>에 저장되고, 같은 내용이 <b>구글 시트</b>에도 사본으로 쌓입니다(밤마다 드라이브 백업 · 텔레그램 브리핑 · 갤럭시 달력용).</p>' +
+      '<p class="small muted" style="margin:0">로그인 계정: ' + esc(em) + ' · 시트로 보낼 변경: ' + (MIRROR.length ? '<b>' + MIRROR.reduce(function (n, j) { return n + j.ops.length; }, 0) + '건 대기</b>' + (S.mirrorError ? ' (' + esc(S.mirrorError) + ')' : '') : '없음') + '</p>' +
+      '<div class="row"><button class="btn" data-act="fb-logout">로그아웃</button><button class="btn ghost" data-act="fb-refill">시트 내용으로 Firebase 다시 채우기</button></div>' +
+      '<p class="hint" style="margin:0"><b>앱으로 설치</b> · PC 크롬: 주소창 오른쪽 설치 아이콘 · 갤럭시 크롬: ⋮ → [홈 화면에 추가] → [설치] · 아이폰 사파리: 공유 → [홈 화면에 추가]. <a href="' + esc(siteBase() + 'mini/') + '" target="_blank">오늘 꼭 미니 창</a>도 따로 설치할 수 있습니다.</p></section>';
+  }
   if (!IS_LIVE) return '';
   var L = S.devices, when = function (x) { return esc(String(x || '').slice(0, 10)); };
   var list = !L ? '<p class="muted" style="margin:0">불러오는 중…</p>' : '<table class="t"><thead><tr><th>기기</th><th>마지막 사용</th><th></th></tr></thead><tbody>' + L.map(function (d) {
@@ -1699,7 +1711,7 @@ function devicesSection() {
     '<div class="row"><button class="btn" data-act="dev-logout">이 기기 로그아웃</button>' + (L && L.length > 1 ? '<button class="btn ghost" data-act="dev-others">다른 기기 모두 해제</button>' : '') + '</div>' +
     '<p class="hint" style="margin:0">처음 여는 기기는 텔레그램으로 받은 접속 코드로 한 번 등록합니다. 180일 동안 쓰지 않은 기기는 자동으로 해제됩니다.</p>' + install + '</section>';
 }
-function loadDevices() { if (!IS_LIVE) return; call('auth.list').then(function (r) { S.devices = r; if (S.view === 'settings') softRender(); }, function () {}); }
+function loadDevices() { if (!IS_LIVE || IS_FB) return; call('auth.list').then(function (r) { S.devices = r; if (S.view === 'settings') softRender(); }, function () {}); }
 function integSections() {
   var I = S.integ;
   if (!I || !I.tg) return '<section class="card stack"><h2>아침 브리핑 · 갤럭시 달력</h2><p class="muted" style="margin:0">불러오는 중…</p></section>';
@@ -2784,6 +2796,19 @@ var lastDayClick = {};
 var ACTIONS = {
   'new-task': function (el) { taskForm(null, { projectId: el.dataset.project, entry: el.dataset.entry, date: el.dataset.date }); },
   'edit-task': function (el) { taskForm(el.dataset.id); },
+  'fb-logout': function () {
+    confirmBox('이 기기에서 로그아웃할까요?' + (QUEUE.length ? '\n아직 저장되지 않은 변경 ' + QUEUE.length + '건은 버려집니다.' : ''), '로그아웃', true).then(function (ok) {
+      if (!ok) return;
+      lsSet(CACHE_KEY, null); lsSet(QKEY, null); lsSet('worklog-fb-linked', null);
+      FB.auth.signOut().then(function () { return FB.db.terminate().then(function () { return FB.db.clearPersistence(); }).catch(function () {}); }).then(function () { location.reload(); });
+    });
+  },
+  'fb-refill': function () {
+    confirmBox('구글 시트에 있는 내용으로 Firebase를 다시 채울까요?\n시트에 없는 기록은 Firebase에서 지워집니다. 백업을 되돌린 뒤에 씁니다.', '다시 채우기', true).then(function (ok) {
+      if (!ok) return;
+      fbFill(true).then(function (n) { toast(n + '건을 다시 채웠습니다'); return fullSync(); }, function (e) { toast(e.message || String(e), 4500); });
+    });
+  },
   'dev-revoke': function (el) { call('auth.revoke', { id: el.dataset.id }).then(function (r) { S.devices = r; render(); toast('해제했습니다'); }); },
   'dev-others': function () { confirmBox('이 기기 말고 등록된 기기를 모두 해제할까요?\n해제된 기기는 다시 접속 코드로 로그인해야 합니다.', '모두 해제', true).then(function (ok) { if (ok) call('auth.revoke', { others: true }).then(function (r) { S.devices = r; render(); toast('다른 기기를 모두 해제했습니다'); }); }); },
   'dev-logout': function () {
@@ -3095,6 +3120,194 @@ if (IS_GAS && google.script.url && google.script.url.getLocation) google.script.
   if (l && l.parameter && l.parameter.view === 'mini' && !S.mini) { S.mini = true; document.body.classList.add('mini'); document.title = 'WorkLog 오늘 꼭'; if (S.booted) render(); }
 });
 setInterval(function () { if (S.mini && IS_LIVE && S.booted && !S.syncing && document.visibilityState === 'visible') deltaSync(); }, 120000);
+
+/* ═════════════════════ 2.0.0 Firebase ═════════════════════
+ * users/{uid}/{표}/{id} 문서 = { d: 기록(JSON 글자), t: updatedAt, x: 삭제 여부, _ts: 서버 시각 }
+ * 화면은 Firestore만 보고 바로 움직이고, 같은 변경을 구글 시트(Apps Script)에도 뒤에서 보내 백업·브리핑·갤럭시 달력에 씁니다. */
+var FB_SDK = 'https://www.gstatic.com/firebasejs/10.14.1/';
+var FB = { ready: null, auth: null, db: null, user: null, mine: {}, unsub: [], trig: null };
+var FB_V = { app: '2.0.0', schema: 10 };
+var MKEY = 'worklog-mirror-v1', MIRROR = [], mirroring = false, mirrorTimer = null;
+if (IS_FB) { try { MIRROR = JSON.parse(lsGet(MKEY) || '[]') || []; } catch (e) { MIRROR = []; } }
+function loadScript(src) { return new Promise(function (res, rej) { var sc = document.createElement('script'); sc.src = src; sc.onload = res; sc.onerror = function () { rej(new Error('Firebase를 불러오지 못했습니다. 인터넷 연결을 확인하세요.')); }; document.head.appendChild(sc); }); }
+function fbInit() {
+  if (FB.ready) return FB.ready;
+  FB.ready = ['firebase-app-compat.js', 'firebase-auth-compat.js', 'firebase-firestore-compat.js'].reduce(function (p, f) { return p.then(function () { return loadScript(FB_SDK + f); }); }, Promise.resolve())
+    .then(function () {
+      if (!firebase.apps.length) firebase.initializeApp(FBC);
+      FB.auth = firebase.auth(); FB.db = firebase.firestore();
+      return FB.db.enablePersistence({ synchronizeTabs: true }).catch(function () {});
+    })
+    .then(function () { return new Promise(function (res) { var off = FB.auth.onAuthStateChanged(function (u) { off(); FB.user = u; res(u); }); }); });
+  return FB.ready;
+}
+function fbCol(t) { return FB.db.collection('users').doc(FB.user.uid).collection(t); }
+function fbOf(doc) { var v = doc.data() || {}; try { return JSON.parse(v.d); } catch (e) { return null; } }
+function fbDoc(rec) { return { d: JSON.stringify(rec), t: rec.updatedAt || '', x: !!rec.deletedAt, _ts: firebase.firestore.FieldValue.serverTimestamp() }; }
+function fbTs(doc) { var v = doc.get('_ts'); return v && v.toMillis ? v.toMillis() : 0; }
+function fbToken() { return FB.user.getIdToken(); }
+/** Apps Script에 보내는 요청(내보내기·백업·텔레그램·휴일 등): 구글 로그인 토큰을 붙입니다. */
+function fbRpc(action, args, extra) {
+  return fbToken().then(function (tok) { return rawRpc(Object.assign({ a: action, args: args || {}, fb: tok }, extra || {})); }).then(function (r) {
+    if (r && r.ok) return r.data;
+    var e = new Error((r && r.error) || '알 수 없는 오류'); if (r && r.auth) e.auth = true; throw e;
+  });
+}
+function fbBatches(writes) {
+  // writes: [[ref, data] | [ref, null(=삭제)]] → 400개씩 나눠 저장
+  var chunks = []; for (var i = 0; i < writes.length; i += 400) chunks.push(writes.slice(i, i + 400));
+  return chunks.reduce(function (p, ch) { return p.then(function () { var b = FB.db.batch(); ch.forEach(function (w) { if (w[1]) b.set(w[0], w[1]); else b.delete(w[0]); }); return b.commit(); }); }, Promise.resolve());
+}
+function fbAllRec(t, id) { var a = S.data[t] || []; for (var i = 0; i < a.length; i++) if (a[i].id === id) return a[i]; return null; }
+function fbApi(action, args) {
+  args = args || {};
+  if (action === 'bootstrap') {
+    var tables = {}, max = 0;
+    return Promise.all(ALL_TABLES.map(function (t) {
+      return fbCol(t).get().then(function (q) { tables[t] = []; q.forEach(function (d) { var r = fbOf(d); if (r) tables[t].push(r); max = Math.max(max, fbTs(d)); }); });
+    })).then(function () { return { tables: tables, meta: S.meta || {}, appVersion: FB_V.app, schemaVersion: FB_V.schema, now: String(max || Date.now() - 60000), loadedFrom: {}, siteUrl: siteBase() }; });
+  }
+  if (action === 'changes') {
+    var since = Number(args.since) || 0, out = {}, mx = since;
+    return Promise.all(ALL_TABLES.map(function (t) {
+      return fbCol(t).where('_ts', '>', firebase.firestore.Timestamp.fromMillis(since)).get().then(function (q) {
+        q.forEach(function (d) { var r = fbOf(d); if (!r) return; (out[t] = out[t] || []).push(r); mx = Math.max(mx, fbTs(d)); });
+      });
+    })).then(function () { return { tables: out, now: String(mx), appVersion: FB_V.app, schemaVersion: FB_V.schema, meta: S.meta }; });
+  }
+  if (action === 'mutate') {
+    var now = isoNow(), res = [], writes = [];
+    (args.ops || []).forEach(function (o) {
+      var rec;
+      if (o.op === 'upsert') { var prev = fbAllRec(o.table, o.rec.id); rec = clone(o.rec); rec.createdAt = (prev && prev.createdAt) || rec.createdAt || now; rec.updatedAt = now; if (rec.deletedAt == null) rec.deletedAt = prev ? prev.deletedAt || '' : ''; }
+      else { var cur = fbAllRec(o.table, o.id); if (!cur) return; rec = clone(cur); rec.deletedAt = o.op === 'delete' ? (rec.deletedAt || now) : ''; rec.updatedAt = now; }
+      FB.mine[o.table + ':' + rec.id] = Date.now();
+      writes.push([fbCol(o.table).doc(rec.id), fbDoc(rec)]); res.push({ table: o.table, rec: rec });
+    });
+    if (!writes.length) return Promise.resolve([]);
+    mirrorPush(res);
+    return fbBatches(writes).then(function () { return res; });
+  }
+  if (action === 'older') return Promise.resolve([]);
+  if (action === 'trash') return Promise.resolve({});
+  if (action === 'restoreBackup' || action === 'importJson') return fbRpc(action, args).then(function (r) { return fbFill(true).then(function () { return r; }); });
+  if (/^auth\./.test(action)) return Promise.resolve([]);
+  return fbRpc(action, args);
+}
+/* 시트 사본(미러): 바뀐 기록을 모아 뒤에서 Apps Script로 보냅니다. 실패하면 이 기기에 남겨 두고 다시 보냅니다. */
+function mirrorPush(res) {
+  MIRROR.push({ ops: res.map(function (x) { return { op: 'upsert', table: x.table, rec: x.rec }; }), at: Date.now() });
+  try { localStorage.setItem(MKEY, JSON.stringify(MIRROR)); } catch (e) {}
+  clearTimeout(mirrorTimer); mirrorTimer = setTimeout(mirrorFlush, 1500);
+}
+function mirrorFlush() {
+  if (mirroring || !MIRROR.length || !FB.user || !API_URL) return;
+  mirroring = true;
+  var take = [], n = 0;
+  while (n < MIRROR.length && take.length < 150) { take = take.concat(MIRROR[n].ops); n++; }
+  fbRpc('mutate', { ops: take }).then(function () {
+    MIRROR.splice(0, n); try { localStorage.setItem(MKEY, JSON.stringify(MIRROR)); } catch (e) {}
+    mirroring = false; S.mirrorError = '';
+    if (take.some(function (o) { return o.table === 'events' || o.table === 'markers'; })) gcalFlushSoon();
+    if (MIRROR.length) mirrorFlush();
+    if (S.view === 'settings') softRender();
+  }, function (e) {
+    mirroring = false; S.mirrorError = (e && e.message) || String(e);
+    clearTimeout(mirrorTimer); mirrorTimer = setTimeout(mirrorFlush, 60000);
+  });
+}
+window.addEventListener('online', function () { if (IS_FB) mirrorFlush(); });
+/** 구글 시트의 데이터를 Firebase에 채웁니다. 처음 옮길 때, 그리고 백업을 되돌린 뒤(replace=true: 시트에 없는 것은 지움). */
+function fbFill(replace) {
+  fbBusy('구글 시트에서 데이터를 가져오는 중…');
+  return fbRpc('dumpAll').then(function (snap) {
+    var writes = [], count = 0;
+    var gets = replace ? Promise.all(ALL_TABLES.map(function (t) { return fbCol(t).get().then(function (q) { var keep = {}; (snap.tables[t] || []).forEach(function (r) { keep[r.id] = 1; }); q.forEach(function (d) { if (!keep[d.id]) writes.push([d.ref, null]); }); }); })) : Promise.resolve();
+    return gets.then(function () {
+      ALL_TABLES.forEach(function (t) { (snap.tables[t] || []).forEach(function (r) { if (!r.id) return; writes.push([fbCol(t).doc(String(r.id)), fbDoc(r)]); count++; }); });
+      fbBusy('Firebase에 저장하는 중… (' + count + '건)');
+      return fbBatches(writes);
+    }).then(function () { return FB.db.collection('users').doc(FB.user.uid).collection('meta').doc('info').set({ migratedAt: isoNow(), count: count, from: 'sheet' }); })
+      .then(function () { fbBusy(''); S.syncedAt = ''; return count; });
+  }, function (e) { fbBusy(''); throw e; });
+}
+function fbBusy(t) {
+  var box = $('#login-root');
+  if (!t) { if (box && box.dataset.busy) { box.className = ''; box.innerHTML = ''; delete box.dataset.busy; } return; }
+  if (!box) { box = document.createElement('div'); box.id = 'login-root'; document.body.appendChild(box); }
+  box.className = 'on'; box.dataset.busy = '1';
+  box.innerHTML = '<div class="card login"><b style="font-size:17px">WorkLog</b><p style="margin:0">' + esc(t) + '</p><p class="hint" style="margin:0">창을 닫지 말고 잠시 기다려 주세요.</p></div>';
+}
+/* 실시간: 다른 기기에서 바뀌면 곧바로 받아옵니다(내가 방금 저장한 것은 건너뜀). */
+function fbWatch() {
+  FB.unsub.forEach(function (u) { try { u(); } catch (e) {} }); FB.unsub = [];
+  var from = firebase.firestore.Timestamp.now();
+  ALL_TABLES.forEach(function (t) {
+    FB.unsub.push(fbCol(t).where('_ts', '>', from).onSnapshot(function (q) {
+      if (q.metadata.hasPendingWrites) return;
+      var other = q.docChanges().some(function (c) { var k = t + ':' + c.doc.id, m = FB.mine[k]; return !(m && Date.now() - m < 60000); });
+      if (!other) return;
+      clearTimeout(FB.trig); FB.trig = setTimeout(function () { if (S.booted && !S.syncing) deltaSync(); }, 700);
+    }, function () {}));
+  });
+}
+function fbLoginScreen(msg, bad) {
+  var box = $('#login-root');
+  if (!box) { box = document.createElement('div'); box.id = 'login-root'; document.body.appendChild(box); }
+  box.className = 'on'; delete box.dataset.busy;
+  box.innerHTML = '<div class="card login"><div class="row" style="gap:10px"><span class="logo-mark">' + icon('check', 18, '#fff') + '</span><b style="font-size:17px">WorkLog' + (S.mini ? ' 오늘 꼭' : '') + '</b></div>' +
+    '<h1 style="margin:0;font-size:20px">구글 계정으로 로그인</h1>' +
+    '<p class="muted" style="margin:0">WorkLog에 연결한 구글 계정으로 로그인하세요. 기기마다 한 번만 하면 됩니다.</p>' +
+    '<button type="button" class="btn primary" id="fb-go" style="height:44px;justify-content:center">구글 계정으로 로그인</button>' +
+    '<div id="lg-msg" class="small" style="min-height:20px;color:' + (bad ? 'var(--danger)' : 'var(--sub)') + '">' + esc(msg || '') + '</div></div>';
+  $('#fb-go').onclick = function () {
+    var b = this; b.disabled = true;
+    var pv = new firebase.auth.GoogleAuthProvider(); pv.setCustomParameters({ prompt: 'select_account' });
+    FB.auth.signInWithPopup(pv).then(function (r) { FB.user = r.user; box.className = ''; box.innerHTML = ''; fbStart(); }, function (e) {
+      b.disabled = false;
+      var c = e && e.code || '';
+      if (/popup-blocked|operation-not-supported|web-storage-unsupported/.test(c)) return FB.auth.signInWithRedirect(pv);
+      if (/popup-closed|cancelled-popup/.test(c)) return;
+      $('#lg-msg').textContent = /unauthorized-domain/.test(c) ? 'Firebase 콘솔 → Authentication → 설정 → 승인된 도메인에 ' + location.hostname + ' 를 추가하세요.' : (e.message || String(e));
+      $('#lg-msg').style.color = 'var(--danger)';
+    });
+  };
+}
+/** 구글 계정을 이 WorkLog의 주인으로 연결(처음 한 번은 접속 코드가 필요). 오프라인이면 지난번 연결을 믿고 진행합니다. */
+function fbLinkCheck() {
+  var key = 'worklog-fb-linked';
+  if (lsGet(key) === FB.user.uid && !navigator.onLine) return Promise.resolve(true);
+  return fbToken().then(function (tok) { return rawRpc({ a: 'fb.link', fb: tok, k: FBC.apiKey, s: lsGet(TOKEN_KEY) || '' }); }).then(function (r) {
+    if (!r.ok) { if (lsGet(key) === FB.user.uid && /연결하지 못했습니다|응답/.test(r.error || '')) return true; throw new Error(r.error); }
+    if (r.data.needCode) return false;
+    lsSet(key, FB.user.uid); S.fbEmail = r.data.email || FB.user.email; return true;
+  }, function (e) { if (lsGet(key) === FB.user.uid) return true; throw e; });
+}
+function fbStart() {
+  fbInit().then(function () {
+    var u = FB.user;
+    if (!u) return fbLoginScreen();
+    return fbLinkCheck().then(function (ok) {
+      if (!ok) { S.fbNeedLink = true; return showLogin('link'); }
+      return FB.db.collection('users').doc(u.uid).collection('meta').doc('info').get().then(function (d) {
+        if (d.exists) return;
+        return fbFill(false).then(function (n) { toast('구글 시트의 데이터 ' + n + '건을 Firebase로 옮겼습니다', 4000); });
+      }).then(function () { lsSet(TOKEN_KEY, null); fbWatch(); startApp(); mirrorFlush(); });
+    });
+  }).catch(function (e) {
+    fbBusy('');
+    if (FB.user && FB.auth) return fbLoginScreen(e.message || String(e), true);
+    $('#main').innerHTML = '<div class="loading">WorkLog를 열지 못했습니다.<br><span class="small">' + esc(e.message || e) + '</span><br><br><button class="btn" onclick="location.reload()">다시 시도</button></div>';
+  });
+}
+function showMoved(site) {
+  var box = $('#login-root');
+  if (!box) { box = document.createElement('div'); box.id = 'login-root'; document.body.appendChild(box); }
+  box.className = 'on';
+  box.innerHTML = '<div class="card login"><b style="font-size:17px">WorkLog</b><h1 style="margin:0;font-size:20px">새 주소에서 여세요</h1><p class="muted" style="margin:0">WorkLog 데이터가 Firebase로 옮겨져, 이 주소에서는 더 이상 고칠 수 없습니다.</p>' +
+    (site ? '<a class="btn primary" style="height:44px;justify-content:center" target="_top" href="' + esc(site) + '">' + esc(site) + '</a>' : '') + '</div>';
+}
+
 /* ═════════════════════ 41. 접속(기기 등록) ═════════════════════ */
 function siteBase() { return location.origin + location.pathname.replace(/mini\/(index\.html)?$/, '').replace(/index\.html$/, ''); }
 function deviceName() {
@@ -3103,15 +3316,15 @@ function deviceName() {
   var app = window.matchMedia && matchMedia('(display-mode: standalone), (display-mode: window-controls-overlay)').matches ? ' 앱' : '';
   return n + app + (IS_GAS ? ' · 구글 링크' : '') + (S.mini ? ' · 미니 창' : '') + ' · ' + todayStr().slice(5).replace('-', '/') + ' 등록';
 }
-function authLost() { lsSet(TOKEN_KEY, null); var b = $('#login-root'); if (!b || b.className !== 'on') showLogin('expired'); }
+function authLost() { if (IS_FB) return; lsSet(TOKEN_KEY, null); var b = $('#login-root'); if (!b || b.className !== 'on') showLogin('expired'); }
 function showLogin(reason) {
   var box = $('#login-root');
   if (!box) { box = document.createElement('div'); box.id = 'login-root'; document.body.appendChild(box); }
   box.className = 'on';
   var needUrl = IS_SITE && !CFG.api;
   box.innerHTML = '<div class="card login"><div class="row" style="gap:10px"><span class="logo-mark">' + icon('check', 18, '#fff') + '</span><b style="font-size:17px">WorkLog' + (S.mini ? ' 오늘 꼭' : '') + '</b></div>' +
-    '<h1 style="margin:0;font-size:20px">' + (reason === 'expired' ? '다시 로그인' : '이 기기 등록') + '</h1>' +
-    '<p class="muted" style="margin:0">' + (reason === 'expired' ? '이 기기의 접속이 끝났습니다. 접속 코드로 다시 로그인하세요. 저장하지 못한 변경은 로그인한 뒤 이어서 저장됩니다.' : '처음 한 번, 접속 코드로 이 기기를 등록합니다. 코드는 WorkLog에 연결한 텔레그램으로만 보내집니다.') + '</p>' +
+    '<h1 style="margin:0;font-size:20px">' + (reason === 'expired' ? '다시 로그인' : reason === 'link' ? '구글 계정 연결 (처음 한 번)' : '이 기기 등록') + '</h1>' +
+    '<p class="muted" style="margin:0">' + (reason === 'link' ? '이 구글 계정(' + esc(FB.user && FB.user.email || '') + ')을 WorkLog의 주인으로 연결합니다. 본인 확인을 위해 처음 한 번만 텔레그램 접속 코드를 입력하세요.' : reason === 'expired' ? '이 기기의 접속이 끝났습니다. 접속 코드로 다시 로그인하세요. 저장하지 못한 변경은 로그인한 뒤 이어서 저장됩니다.' : '처음 한 번, 접속 코드로 이 기기를 등록합니다. 코드는 WorkLog에 연결한 텔레그램으로만 보내집니다.') + '</p>' +
     (needUrl ? '<label class="f"><span>서버 주소 (Apps Script 웹앱 URL)</span><input class="input" id="lg-api" placeholder="https://script.google.com/macros/s/…/exec" value="' + esc(API_URL) + '" autocomplete="off"></label>' : '') +
     '<button type="button" class="btn primary" id="lg-req" style="height:44px;justify-content:center">텔레그램으로 접속 코드 받기</button>' +
     '<div id="lg-msg" class="small" style="min-height:20px"></div>' +
@@ -3146,6 +3359,7 @@ function showLogin(reason) {
       f.querySelector('button').disabled = false;
       if (!r.ok) return msg(r.error, true);
       lsSet(TOKEN_KEY, r.data.token); box.className = ''; box.innerHTML = '';
+      if (S.fbNeedLink) { S.fbNeedLink = false; toast('확인했습니다. 구글 계정을 연결합니다'); return fbStart(); }
       toast('이 기기를 등록했습니다');
       if (!S.booted) startApp(); else { fullSync().catch(function () {}); flushQueue(); }
     }, function (e) { f.querySelector('button').disabled = false; msg(e.message || String(e), true); });
@@ -3157,7 +3371,7 @@ function startApp() {
     $('#main').innerHTML = '<div class="loading">데이터를 불러오지 못했습니다.<br><span class="small">' + esc(e.message || e) + '</span><br><br><button class="btn" onclick="location.reload()">다시 시도</button></div>';
   });
 }
-if (IS_LIVE && (!lsGet(TOKEN_KEY) || (IS_SITE && !API_URL))) showLogin(); else startApp();
+if (IS_FB) fbStart(); else if (IS_LIVE && (!lsGet(TOKEN_KEY) || (IS_SITE && !API_URL))) showLogin(); else startApp();
 if (IS_SITE && 'serviceWorker' in navigator) window.addEventListener('load', function () { navigator.serviceWorker.register(window.WL_SW || 'sw.js').catch(function () {}); });
 </script>
 </body>
