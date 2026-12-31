@@ -1,4 +1,4 @@
-# WorkLog 2.0.0
+# WorkLog 2.1.0
 
 개인 업무일정 관리 WorkLog의 화면(웹 앱)입니다.
 
